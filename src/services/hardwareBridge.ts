@@ -93,6 +93,7 @@ export class HardwareBridge {
   private wsMaxReconnectAttempts: number = 8
   private wsTargetUrl: string = 'ws://192.168.4.1/ws'
   private isIntentionalDisconnect: boolean = false
+  private jsonAutoRequested: boolean = false
 
   private bleDevice: any = null
   private bleRxChar: any = null
@@ -103,6 +104,52 @@ export class HardwareBridge {
   private onEventCallback?: HardwareEventCallback
 
   // Cached state assembled from thesis.ino / working_4.ino compact, detailed, JSON, and event serial lines
+  private createDefaultEsp32Cache() {
+    return {
+      stateCode: 0,
+      stateName: 'NO BATTERY',
+      stateReason: defaultStateReason(0),
+      relayClosed: false,
+      forceMode: 0 as 0 | 1 | 2,
+      uptimeStr: '00:00:00',
+      vTeg: 0,
+      vBat: 0,
+      batPct: undefined as number | undefined,
+      iBat: 0,
+      iTeg: 0,
+      pBatW: 0,
+      pHarvW: 0,
+      whTotal: 0,
+      whHarv: 0,
+      vTegPeak: 0,
+      tHot: 0,
+      tCold: 0,
+      tAmb: 0,
+      hum: 0,
+      hotFault: false,
+      coldFault: false,
+      hotWhy: 'ok',
+      coldWhy: 'ok',
+      dhtOk: true,
+      ts1Tripped: false,
+      overcurrentLatched: false,
+      batHot: false,
+      vOpenNow: 14.6,
+      vCloseNow: 12.9,
+      vHardNow: 14.8,
+      batTrim: 1.1011,
+      tegTrim: 1.1679,
+      curTrim: 1.0,
+      acsVolts: 2.5,
+      acsZero: 2.5,
+      alarmsText: 'none',
+      activeAlarms: [] as string[],
+      note: undefined as string | undefined,
+      inaOk: true,
+      lastIntegrationMs: 0,
+    }
+  }
+
   private esp32Cache: Esp32HardwareStatus & {
     vTeg: number
     vBat: number
@@ -114,48 +161,11 @@ export class HardwareBridge {
     tAmb: number
     hum: number
     lastIntegrationMs: number
-  } = {
-    stateCode: 0,
-    stateName: 'NO BATTERY',
-    stateReason: defaultStateReason(0),
-    relayClosed: false,
-    forceMode: 0,
-    uptimeStr: '00:00:00',
-    vTeg: 0,
-    vBat: 0,
-    batPct: undefined,
-    iBat: 0,
-    iTeg: 0,
-    pBatW: 0,
-    pHarvW: 0,
-    whTotal: 0,
-    whHarv: 0,
-    vTegPeak: 0,
-    tHot: 0,
-    tCold: 0,
-    tAmb: 0,
-    hum: 0,
-    hotFault: false,
-    coldFault: false,
-    hotWhy: 'ok',
-    coldWhy: 'ok',
-    dhtOk: true,
-    ts1Tripped: false,
-    overcurrentLatched: false,
-    batHot: false,
-    vOpenNow: 14.6,
-    vCloseNow: 12.9,
-    vHardNow: 14.8,
-    batTrim: 1.1011,
-    tegTrim: 1.1679,
-    curTrim: 1.0,
-    acsVolts: 2.5,
-    acsZero: 2.5,
-    alarmsText: 'none',
-    activeAlarms: [],
-    note: undefined,
-    inaOk: true,
-    lastIntegrationMs: 0,
+  } = this.createDefaultEsp32Cache()
+
+  private resetSessionCache() {
+    this.jsonAutoRequested = false
+    this.esp32Cache = this.createDefaultEsp32Cache()
   }
 
   constructor(
@@ -272,6 +282,7 @@ export class HardwareBridge {
         await this.port.setSignals({ dataTerminalReady: true, requestToSend: true }).catch(() => {})
       }
 
+      this.resetSessionCache()
       this.state.status = 'connected'
       this.state.transport = 'serial'
       this.state.deviceName = 'ESP32 TEG Charger (USB Serial)'
@@ -279,7 +290,6 @@ export class HardwareBridge {
       this.state.lastError = null
       this.appendLog('sys', `Connected to ESP32 over USB Serial at ${baud} baud.`)
       this.notifyState()
-      this.emitFromEsp32Cache('serial')
 
       this.startSerialReadLoop('serial')
       return true
@@ -340,6 +350,7 @@ export class HardwareBridge {
         await this.port.setSignals({ dataTerminalReady: true, requestToSend: true }).catch(() => {})
       }
 
+      this.resetSessionCache()
       this.state.status = 'connected'
       this.state.transport = 'bluetooth'
       this.state.deviceName = 'TEG_Charger (Bluetooth SPP)'
@@ -347,7 +358,6 @@ export class HardwareBridge {
       this.state.lastError = null
       this.appendLog('sys', `Connected to TEG_Charger over Bluetooth Serial (${baud} baud).`)
       this.notifyState()
-      this.emitFromEsp32Cache('bluetooth')
 
       this.startSerialReadLoop('bluetooth')
       return true
@@ -418,6 +428,7 @@ export class HardwareBridge {
     } catch (err) {
       console.warn('Error closing port', err)
     } finally {
+      this.jsonAutoRequested = false
       this.state.status = 'standby'
       this.state.transport = 'none'
       this.state.portInfo = 'None (Standby Mode)'
@@ -529,6 +540,7 @@ export class HardwareBridge {
         }
       })
 
+      this.resetSessionCache()
       this.state.status = 'connected'
       this.state.transport = 'bluetooth'
       this.state.deviceName = devName
@@ -536,7 +548,6 @@ export class HardwareBridge {
       this.state.lastError = null
       this.appendLog('sys', `ESP32 Bluetooth (${devName}) connected! Receiving live telemetry stream.`)
       this.notifyState()
-      this.emitFromEsp32Cache('bluetooth')
       return true
     } catch (err: any) {
       const rawMsg = err?.message || 'Bluetooth connection failed'
@@ -575,6 +586,7 @@ export class HardwareBridge {
     } catch (err) {
       console.warn('Error disconnecting BLE', err)
     } finally {
+      this.jsonAutoRequested = false
       this.state.status = 'standby'
       this.state.transport = 'none'
       this.state.portInfo = 'None (Standby Mode)'
@@ -587,6 +599,7 @@ export class HardwareBridge {
   public connectWebSocket(url: string = 'ws://192.168.4.1/ws', isAutoRetry: boolean = false) {
     this.wsTargetUrl = url
     if (!isAutoRetry) {
+      this.resetSessionCache()
       this.isIntentionalDisconnect = false
       this.wsReconnectAttempts = 0
       if (this.wsReconnectTimer) {
@@ -736,6 +749,7 @@ export class HardwareBridge {
       this.socket.close()
       this.socket = null
     }
+    this.jsonAutoRequested = false
     this.state.status = 'standby'
     this.state.transport = 'none'
     this.state.portInfo = 'None (Standby Mode)'
@@ -1187,10 +1201,28 @@ export class HardwareBridge {
               }
             }
           } else if (seg.startsWith('AMB ')) {
-            const m = seg.match(/AMB\s+([-\d.]+)\s*C/i)
+            const m = seg.match(/AMB\s+([-\d.]+)\s*C(?:\s*(?:\/\s*)?([-\d.]+)\s*%)?/i)
             if (m) {
               const ta = parseFloat(m[1])
-              if (Number.isFinite(ta) && ta > 0) this.esp32Cache.tAmb = ta
+              if (Number.isFinite(ta) && ta > 0) {
+                this.esp32Cache.tAmb = ta
+                this.esp32Cache.dhtOk = true
+              }
+              if (m[2] !== undefined) {
+                const hm = parseFloat(m[2])
+                if (Number.isFinite(hm) && hm >= 0) this.esp32Cache.hum = hm
+              }
+            }
+          } else if (seg.startsWith('HUM ')) {
+            const m = seg.match(/HUM\s+([-\d.]+)\s*%/i)
+            if (m) {
+              const hm = parseFloat(m[1])
+              if (Number.isFinite(hm) && hm >= 0) {
+                this.esp32Cache.hum = hm
+                this.esp32Cache.dhtOk = true
+              } else {
+                this.esp32Cache.hum = 0
+              }
             }
           } else if (seg.startsWith('ALARMS:')) {
             this.parseAlarmsField(seg.slice(7))
@@ -1199,6 +1231,13 @@ export class HardwareBridge {
 
         this.updateTempCompLimits()
         this.emitFromEsp32Cache(source)
+
+        // thesis_updated.ino boots with jsonMode=false; request 'j' once when compact text arrives
+        // (and never on JSON frames) so "hum" streams cleanly without toggling JSON OFF on reconnect.
+        if (!this.jsonAutoRequested) {
+          this.jsonAutoRequested = true
+          void this.sendCommand('j')
+        }
         return
       }
 
@@ -1460,12 +1499,14 @@ export class HardwareBridge {
 
         // Handle structured JSON event packets from BLE/Serial firmware: {"type":"event","timestamp":"HH:MM:SS","message":"..."}
         if (json.type === 'event' && typeof json.message === 'string') {
+          this.jsonAutoRequested = true
           const ts = typeof json.timestamp === 'string' ? json.timestamp : this.esp32Cache.uptimeStr
           this.parseIncomingPayload(`[${ts}] >>> ${json.message}`, source)
           return
         }
 
         if (json.type === 'telemetry' || json.vTeg !== undefined || json.vBat !== undefined || json.stateName !== undefined) {
+          this.jsonAutoRequested = true
           if (typeof json.timestamp === 'string') this.esp32Cache.uptimeStr = json.timestamp
           if (typeof json.uptime === 'string') this.esp32Cache.uptimeStr = json.uptime
           if (typeof json.stateName === 'string') {
@@ -1539,8 +1580,15 @@ export class HardwareBridge {
               this.esp32Cache.dhtOk = true
             }
           }
-          if (json.hum !== undefined && Number.isFinite(Number(json.hum)) && Number(json.hum) >= 0) {
-            this.esp32Cache.hum = Number(json.hum)
+          const rawHumField = json.hum ?? json.humidity ?? json.dht_hum
+          if (rawHumField !== undefined && Number.isFinite(Number(rawHumField))) {
+            const hm = Number(rawHumField)
+            if (hm >= 0) {
+              this.esp32Cache.hum = hm
+            } else {
+              this.esp32Cache.hum = 0
+              this.esp32Cache.dhtOk = false
+            }
           }
           if (typeof json.dhtOK === 'boolean') this.esp32Cache.dhtOk = json.dhtOK
           if (typeof json.ts1 === 'boolean') this.esp32Cache.ts1Tripped = json.ts1
@@ -1607,8 +1655,8 @@ export class HardwareBridge {
           safeAmbient = 28
         }
 
-        const rawHumVal = Number(json.humidity ?? json.dht_hum)
-        const safeHumidity = Number.isFinite(rawHumVal) ? Math.min(100, Math.max(0, rawHumVal)) : 60
+        const rawHumVal = Number(json.hum ?? json.humidity ?? json.dht_hum)
+        const safeHumidity = Number.isFinite(rawHumVal) ? Math.min(100, Math.max(0, rawHumVal)) : 0
 
         const rawBattVVal = Number(json.batteryV ?? json.battery_voltage ?? json.v_batt)
         let safeBattV = 12.0
@@ -1730,6 +1778,10 @@ export class HardwareBridge {
   public async sendCommand(command: string): Promise<boolean> {
     const trimmed = command.trim()
     if (!trimmed) return false
+    const lowerCmd = trimmed.toLowerCase()
+    if (lowerCmd === 'j' || lowerCmd === 'd') {
+      this.jsonAutoRequested = true
+    }
     const formatted = trimmed + '\r\n'
     this.appendLog('out', trimmed)
 

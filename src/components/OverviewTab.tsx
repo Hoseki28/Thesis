@@ -189,8 +189,8 @@ export function OverviewTab({
     !hasValidBattery
       ? 0
       : stateCode === 2 || stateCode === 7 || espStateName === 'FULL-HOLD' || espStateName === 'FULL'
-      ? 100
-      : Math.min(100, Math.max(0, Math.round(rawSocVal)))
+        ? 100
+        : Math.min(100, Math.max(0, Math.round(rawSocVal)))
 
   const batteryStageBadge = (() => {
     if (!isConnected) return { label: 'STANDBY', tone: 'neutral' as const }
@@ -336,10 +336,10 @@ export function OverviewTab({
             {isRelayClosed
               ? 'CHARGING'
               : stateCode === 7 || espStateName === 'FULL'
-              ? 'FULL'
-              : stateCode === 2 || espStateName === 'FULL-HOLD'
-              ? 'FULL-HOLD'
-              : 'HOLD/OFF'}
+                ? 'FULL'
+                : stateCode === 2 || espStateName === 'FULL-HOLD'
+                  ? 'FULL-HOLD'
+                  : 'HOLD/OFF'}
           </span>
         </div>
       </section>
@@ -461,20 +461,30 @@ export function OverviewTab({
             </div>
           </div>
 
-          <div
-            className="flex items-center justify-start mt-2 mb-0.5"
-            role="meter"
-            aria-valuenow={activeBars}
-            aria-valuemin={0}
-            aria-valuemax={4}
-            aria-label={`Battery level ${activeBars} of 4 bars (${batteryStageBadge.label})`}
-          >
-            <Battery4BarIcon
-              activeBars={activeBars}
-              isDark={isDark}
-              isCharging={isActivelyCharging}
-              size={92}
-            />
+          <div className="flex items-center justify-between gap-2 mt-2 mb-0.5">
+            <div
+              className="flex items-center justify-start"
+              role="meter"
+              aria-valuenow={activeBars}
+              aria-valuemin={0}
+              aria-valuemax={4}
+              aria-label={`Est. Charge (${battPct}%) · ${activeBars} of 4 bars (${batteryStageBadge.label})`}
+            >
+              <Battery4BarIcon
+                activeBars={activeBars}
+                isDark={isDark}
+                isCharging={isActivelyCharging}
+                size={92}
+              />
+            </div>
+            <div className="text-right">
+              <span className={`text-[8.5px] font-bold uppercase tracking-wider block ${isDark ? 'text-zinc-400' : 'text-zinc-600'}`}>
+                Est. Charge (%)
+              </span>
+              <span className={`text-xs font-mono font-black tabular-nums ${isDark ? 'text-white' : 'text-zinc-900'}`}>
+                {hasValidBattery ? `${battPct}%` : '--%'}
+              </span>
+            </div>
           </div>
         </div>
 

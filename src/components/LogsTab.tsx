@@ -94,8 +94,6 @@ export function LogsTab({
       onExportCsv(exportIntervalSec)
     } else {
       historyManager.exportCsv(
-        telemetry?.feedstock || 'Biomass_Charcoal',
-        telemetry?.runId || 'RUN-01',
         'bteg_esp32_readings_excel',
         telemetry,
         exportIntervalSec

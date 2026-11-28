@@ -32,7 +32,19 @@ export class TelemetryHistoryManager {
     }
   }
 
+  private isDisconnectedRecord(rec: any): boolean {
+    if (!rec) return true
+    if (rec.source === 'offline') return true
+    const stateStr = String(rec.espStateStr || rec.stateName || rec.esp32?.stateName || '')
+      .trim()
+      .toUpperCase()
+    return stateStr === 'DISCONNECTED'
+  }
+
   public addPoint(data: TelemetryData) {
+    if (this.isDisconnectedRecord(data)) {
+      return
+    }
     const timeStr = new Date(data.timestamp).toLocaleTimeString('en-US', {
       timeZone: 'Asia/Manila',
       hour: 'numeric',
@@ -104,7 +116,7 @@ export class TelemetryHistoryManager {
       ? (data.hum as number)
       : Number.isFinite(data.humidity)
       ? data.humidity
-      : 65.0
+      : 0
 
     const isRelayClosed = Boolean(data.relayOn ?? data.relays?.dcBus)
     const relayStateStr = isRelayClosed ? 'CLOSED (Charging Active)' : 'OPEN (Standby / Hold)'
@@ -221,62 +233,63 @@ export class TelemetryHistoryManager {
   }
 
   public getExportRowCount(intervalSeconds: number = 900): number {
-    const base: Array<{ timestamp?: number }> = this.fullLog.length > 0 ? this.fullLog : this.points
+    const rawBase: Array<any> = this.fullLog.length > 0 ? this.fullLog : this.points
+    const base = rawBase.filter((r) => !this.isDisconnectedRecord(r))
     if (base.length === 0) return 0
     return this.filterByInterval<{ timestamp?: number }>(base, intervalSeconds).length
   }
 
   /**
-   * Export recorded telemetry points to a clean CSV file specifically formatted for Excel analysis.
-   * Defaults to 15-minute (900s) intervals so multi-hour thesis runs produce clean, compact Excel tables.
-   * Prepends UTF-8 BOM (\uFEFF) so Excel on Windows immediately opens columns without delimiter confusion.
+   * Build 18-column Excel-ready CSV string from connected ESP32 telemetry records.
+   * Excludes DISCONNECTED / offline rows so Elapsed_Min starts cleanly at 0.0.
    */
-  public exportCsv(
-    feedstock?: string,
-    runId?: string,
-    filenamePrefix: string = 'bteg_esp32_readings_excel',
+  public buildCsvContent(
     fallbackCurrent?: TelemetryData,
     intervalSeconds: number = 900
-  ): boolean {
-    const rawRecords: Array<any> = this.fullLog.length > 0
-      ? this.fullLog
-      : this.points.length > 0
-      ? this.points.map((pt) => ({
-          ...pt,
-          vBat: pt.batteryVoltage,
-          vTeg: pt.tegVoltage,
-          iBat: pt.tegCurrent,
-          pBat: Math.round(pt.batteryVoltage * pt.tegCurrent * 100) / 100,
-          pHarv: pt.tegPower,
-          whHarv: 0.0,
-          tHot: pt.stoveTemp,
-          tCold: pt.coldFaceTemp,
-          dT: pt.deltaT,
-          tAmb: pt.ambientTemp,
-          hum: pt.humidity,
-          phtTime: pt.time,
-          relayStr: 'STANDBY (OPEN)',
-          espStateStr: 'HOLD/OFF',
-          alarmsStr: 'NOMINAL',
-        }))
-      : fallbackCurrent
-      ? [
-          {
-            ...fallbackCurrent,
-            relayStr: (fallbackCurrent.relayOn ?? fallbackCurrent.relays?.dcBus)
-              ? 'CLOSED (Charging Active)'
-              : 'OPEN (Standby / Hold)',
-            espStateStr: fallbackCurrent.stateName || fallbackCurrent.esp32?.stateName || 'HOLD/OFF',
-            alarmsStr:
-              fallbackCurrent.activeAlarms && fallbackCurrent.activeAlarms.length > 0
-                ? fallbackCurrent.activeAlarms.join('; ')
-                : fallbackCurrent.alarmsText || 'NOMINAL',
-          },
-        ]
-      : []
+  ): string | null {
+    const connectedFullLog = this.fullLog.filter((r) => !this.isDisconnectedRecord(r))
+    const connectedPoints = this.points.filter((pt) => !this.isDisconnectedRecord(pt))
+
+    const rawRecords: Array<any> =
+      connectedFullLog.length > 0
+        ? connectedFullLog
+        : connectedPoints.length > 0
+        ? connectedPoints.map((pt) => ({
+            ...pt,
+            vBat: pt.batteryVoltage,
+            vTeg: pt.tegVoltage,
+            iBat: pt.tegCurrent,
+            pBat: Math.round(pt.batteryVoltage * pt.tegCurrent * 100) / 100,
+            pHarv: pt.tegPower,
+            whHarv: 0.0,
+            tHot: pt.stoveTemp,
+            tCold: pt.coldFaceTemp,
+            dT: pt.deltaT,
+            tAmb: pt.ambientTemp,
+            hum: pt.humidity,
+            phtTime: pt.time,
+            relayStr: 'STANDBY (OPEN)',
+            espStateStr: 'HOLD/OFF',
+            alarmsStr: 'NOMINAL',
+          }))
+        : fallbackCurrent && !this.isDisconnectedRecord(fallbackCurrent)
+        ? [
+            {
+              ...fallbackCurrent,
+              relayStr: (fallbackCurrent.relayOn ?? fallbackCurrent.relays?.dcBus)
+                ? 'CLOSED (Charging Active)'
+                : 'OPEN (Standby / Hold)',
+              espStateStr: fallbackCurrent.stateName || fallbackCurrent.esp32?.stateName || 'HOLD/OFF',
+              alarmsStr:
+                fallbackCurrent.activeAlarms && fallbackCurrent.activeAlarms.length > 0
+                  ? fallbackCurrent.activeAlarms.join('; ')
+                  : fallbackCurrent.alarmsText || 'NOMINAL',
+            },
+          ]
+        : []
 
     if (rawRecords.length === 0) {
-      return false
+      return null
     }
 
     const records = this.filterByInterval(rawRecords, intervalSeconds)
@@ -286,10 +299,8 @@ export class TelemetryHistoryManager {
       'Date (PHT)',
       'Time (PHT)',
       'Elapsed_Min',
-      'Run_ID',
-      'Feedstock',
       'Battery_Voltage_V',
-      'Battery_SOC_Percent',
+      'Est_Charge_Indicator_Percent',
       'TEG_Voltage_V',
       'TEG_Current_A',
       'In_Battery_Power_W',
@@ -331,8 +342,6 @@ export class TelemetryHistoryManager {
     }
 
     const rows = records.map((row: any) => {
-      const activeFeedstock = feedstock || row.feedstock || 'Biomass_Charcoal'
-      const activeRunId = runId || row.runId || 'RUN-01'
       const rowTs = row.timestamp || Date.now()
       const { dateStr, timeStr } = formatExcelDateTime(rowTs)
       const elapsedMin = Math.max(0, (rowTs - firstTs) / 60000).toFixed(1)
@@ -344,7 +353,7 @@ export class TelemetryHistoryManager {
       const pHarvNum = Number.isFinite(row.pHarv) ? Number(row.pHarv) : Number(row.tegPower || vTegNum * iBatNum)
 
       const vBat = vBatNum.toFixed(2)
-      const soc = Math.round(row.batteryPct ?? 0)
+      const estChargePct = Math.round(row.batPct ?? row.batteryPct ?? 0)
       const vTeg = vTegNum.toFixed(2)
       const iBat = iBatNum.toFixed(3)
       const pBat = pBatNum.toFixed(2)
@@ -353,8 +362,10 @@ export class TelemetryHistoryManager {
       const tHot = Number.isFinite(row.tHot) ? Number(row.tHot).toFixed(1) : Number(row.stoveTemp || 0).toFixed(1)
       const tCold = Number.isFinite(row.tCold) ? Number(row.tCold).toFixed(1) : Number(row.coldFaceTemp || 25).toFixed(1)
       const dT = Number.isFinite(row.dT) ? Number(row.dT).toFixed(1) : Number(row.deltaT || 0).toFixed(1)
-      const tAmb = Number.isFinite(row.tAmb) ? Number(row.tAmb).toFixed(1) : Number(row.ambientTemp || 31.2).toFixed(1)
-      const hum = Math.round(row.hum ?? row.humidity ?? 65)
+      const tAmb = Number.isFinite(row.tAmb) ? Number(row.tAmb).toFixed(1) : Number(row.ambientTemp || 0).toFixed(1)
+      const hum = Math.round(
+        Number.isFinite(row.hum) ? Number(row.hum) : Number.isFinite(row.humidity) ? Number(row.humidity) : 0
+      )
 
       const relay = row.relayStr || (row.relayOn ? 'CLOSED (Charging Active)' : 'OPEN (Standby / Hold)')
       const espState = row.espStateStr || row.stateName || 'HOLD/OFF'
@@ -364,10 +375,8 @@ export class TelemetryHistoryManager {
         `="${dateStr}"`,
         `="${timeStr}"`,
         elapsedMin,
-        `"${activeRunId}"`,
-        `"${activeFeedstock}"`,
         vBat,
-        soc,
+        estChargePct,
         vTeg,
         iBat,
         pBat,
@@ -384,7 +393,24 @@ export class TelemetryHistoryManager {
       ]
     })
 
-    const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\r\n')
+    return [headers.join(','), ...rows.map((r) => r.join(','))].join('\r\n')
+  }
+
+  /**
+   * Export recorded telemetry points to a clean 18-column CSV file specifically formatted for Excel analysis.
+   * Defaults to 15-minute (900s) intervals so multi-hour thesis runs produce clean, compact Excel tables.
+   * Prepends UTF-8 BOM (\uFEFF) so Excel on Windows immediately opens columns without delimiter confusion.
+   */
+  public exportCsv(
+    filenamePrefix: string = 'bteg_esp32_readings_excel',
+    fallbackCurrent?: TelemetryData,
+    intervalSeconds: number = 900
+  ): boolean {
+    const csvContent = this.buildCsvContent(fallbackCurrent, intervalSeconds)
+    if (!csvContent) {
+      return false
+    }
+
     // Prepend \uFEFF Byte Order Mark for Microsoft Excel compatibility
     const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)

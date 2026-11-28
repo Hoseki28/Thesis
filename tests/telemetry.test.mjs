@@ -39,6 +39,8 @@ test('Tianneng TNE12-15 temperature-compensated charging limits', () => {
     vClose: 12.72,
     vHard: 14.56,
   })
+  // At 33.8 C (+8.8 C above 25 C): 12.90 - 0.1584 = 12.7416 -> 12.74 V resume limit
+  assert.equal(Math.round(computeTne1215TempLimits(33.8, true).vClose * 100) / 100, 12.74)
   // DHT22 fault falls back to conservative 14.2V
   assert.equal(computeTne1215TempLimits(35.0, false).vOpen, 14.2)
 })
@@ -121,8 +123,23 @@ test('PWA manifest and service worker exist and are valid', () => {
   assert.equal(manifest.display, 'standalone')
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2)
   const sw = fs.readFileSync(path.resolve('public/sw.js'), 'utf8')
+  assert.match(sw, /teg-monitoring-pwa-v4\.31/)
   assert.match(sw, /caches\.open/)
   assert.match(sw, /cache\.addAll/)
+})
+
+test('CSV export defines 18 columns with Est_Charge_Indicator_Percent and skips DISCONNECTED rows', () => {
+  const src = fs.readFileSync(path.resolve('src/services/telemetryHistory.ts'), 'utf8')
+  const headersMatch = src.match(/const headers = \[([\s\S]*?)\]/)
+  assert.ok(headersMatch, 'headers array must exist in telemetryHistory.ts')
+  const headers = [...headersMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1])
+  assert.equal(headers.length, 18, `Expected 18 CSV columns, found ${headers.length}: ${headers.join(', ')}`)
+  assert.ok(headers.includes('Est_Charge_Indicator_Percent'))
+  assert.ok(headers.includes('Relative_Humidity_Percent'))
+  assert.ok(!headers.includes('Battery_SOC_Percent'))
+  assert.ok(!headers.includes('Run_ID'))
+  assert.ok(!headers.includes('Feedstock'))
+  assert.match(src, /isDisconnectedRecord/)
 })
 
 test('Charging indicator appears only while charging and hides when idle/open/disconnected', () => {

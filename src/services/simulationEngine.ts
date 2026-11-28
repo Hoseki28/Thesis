@@ -253,9 +253,9 @@ export class SimulationEngine {
     const rawCoPpm = Math.max(0, Math.round(targetCo + coJitter))
 
     // 7. Simulated thesis.ino ESP32 State Machine and Counters
-    const vOpen = 14.4 - 0.018 * Math.max(0, ambientTemp - 25.0)
-    const vClose = 13.6 - 0.018 * Math.max(0, ambientTemp - 25.0)
-    const vHard = 14.6 - 0.018 * Math.max(0, ambientTemp - 25.0)
+    const vOpen = 14.6 - 0.024 * (ambientTemp - 25.0)
+    const vClose = 12.9 - 0.018 * (ambientTemp - 25.0)
+    const vHard = 14.8 - 0.024 * (ambientTemp - 25.0)
 
     let simState = 1
     let simStateName = 'CHARGING'

@@ -169,6 +169,12 @@ export default function App() {
               : 'None'
 
       if (hardwareState.status === 'connected') {
+        historyManagerRef.current.clearHistory()
+        setHistoryPoints([])
+        const nowMs = Date.now()
+        sessionStartMsRef.current = nowMs
+        sessionStorage.setItem('bteg_session_start_ms', nowMs.toString())
+
         const msg =
           lang === 'fil'
             ? `Kumpirmado: Nakakabit na ang ESP32 via ${transportName}!`
@@ -182,6 +188,7 @@ export default function App() {
           `Nakakabit na ang ESP32 via ${transportName} (${hardwareState.portInfo})`,
           'esp32'
         )
+        prevStatusRef.current = hardwareState.status
         return () => clearTimeout(timer)
       } else if (prevStatusRef.current === 'connected' && hardwareState.status === 'standby') {
         systemLogManager.addSystemLog(
@@ -254,9 +261,7 @@ export default function App() {
     bridgeRef.current = bridge
 
     // Simulation is not auto-started: dashboard strictly responds to physical ESP32
-    const initialBaseline = getOfflineTelemetry(calibrationRef.current)
-    historyManagerRef.current.addPoint(initialBaseline)
-    setHistoryPoints(historyManagerRef.current.getPoints())
+    setHistoryPoints([])
 
     return () => {
       bridge.disconnectAll()
@@ -391,7 +396,7 @@ export default function App() {
       }))
     } else if (prevLowBattRef.current && !lowBattery) {
       systemLogManager.addSystemLog(
-        `Battery recovery: SOC restored to ${telemetry.batteryPct}% (${telemetry.batteryVoltage.toFixed(2)}V)`,
+        `Battery recovery: Est. Charge (%) restored to ${telemetry.batteryPct}% (${telemetry.batteryVoltage.toFixed(2)}V)`,
         'info',
         `Naka-recover ang baterya: Umabot sa ${telemetry.batteryPct}% (${telemetry.batteryVoltage.toFixed(2)}V)`,
         'threshold'
@@ -541,8 +546,6 @@ export default function App() {
               onClearLogs={() => systemLogManager.clearLogs()}
               onExportCsv={(intervalSeconds = 900) => {
                 historyManagerRef.current.exportCsv(
-                  telemetry.feedstock || 'Biomass_Charcoal',
-                  telemetry.runId || 'RUN-01',
                   'bteg_esp32_readings_excel',
                   telemetry,
                   intervalSeconds
