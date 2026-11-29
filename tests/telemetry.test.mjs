@@ -123,7 +123,7 @@ test('PWA manifest and service worker exist and are valid', () => {
   assert.equal(manifest.display, 'standalone')
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2)
   const sw = fs.readFileSync(path.resolve('public/sw.js'), 'utf8')
-  assert.match(sw, /teg-monitoring-pwa-v4\.31/)
+  assert.match(sw, /teg-monitoring-pwa-v4\.32/)
   assert.match(sw, /caches\.open/)
   assert.match(sw, /cache\.addAll/)
 })
