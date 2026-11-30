@@ -123,19 +123,19 @@ test('PWA manifest and service worker exist and are valid', () => {
   assert.equal(manifest.display, 'standalone')
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2)
   const sw = fs.readFileSync(path.resolve('public/sw.js'), 'utf8')
-  assert.match(sw, /teg-monitoring-pwa-v4\.32/)
+  assert.match(sw, /teg-monitoring-pwa-v4\.33/)
   assert.match(sw, /caches\.open/)
   assert.match(sw, /cache\.addAll/)
 })
 
-test('CSV export defines 18 columns with Est_Charge_Indicator_Percent and skips DISCONNECTED rows', () => {
+test('CSV export defines 17 columns with Est_Charge_Indicator_Percent and skips DISCONNECTED rows', () => {
   const src = fs.readFileSync(path.resolve('src/services/telemetryHistory.ts'), 'utf8')
   const headersMatch = src.match(/const headers = \[([\s\S]*?)\]/)
   assert.ok(headersMatch, 'headers array must exist in telemetryHistory.ts')
   const headers = [...headersMatch[1].matchAll(/'([^']+)'/g)].map((m) => m[1])
-  assert.equal(headers.length, 18, `Expected 18 CSV columns, found ${headers.length}: ${headers.join(', ')}`)
+  assert.equal(headers.length, 17, `Expected 17 CSV columns, found ${headers.length}: ${headers.join(', ')}`)
   assert.ok(headers.includes('Est_Charge_Indicator_Percent'))
-  assert.ok(headers.includes('Relative_Humidity_Percent'))
+  assert.ok(!headers.includes('Relative_Humidity_Percent'))
   assert.ok(!headers.includes('Battery_SOC_Percent'))
   assert.ok(!headers.includes('Run_ID'))
   assert.ok(!headers.includes('Feedstock'))

@@ -240,7 +240,7 @@ export class TelemetryHistoryManager {
   }
 
   /**
-   * Build 18-column Excel-ready CSV string from connected ESP32 telemetry records.
+   * Build 17-column Excel-ready CSV string from connected ESP32 telemetry records.
    * Excludes DISCONNECTED / offline rows so Elapsed_Min starts cleanly at 0.0.
    */
   public buildCsvContent(
@@ -310,7 +310,6 @@ export class TelemetryHistoryManager {
       'Cold_Sink_Temp_C',
       'Delta_T_Seebeck_C',
       'Ambient_Temp_C',
-      'Relative_Humidity_Percent',
       'Charger_Relay_GPIO14',
       'ESP32_State_Machine',
       'Active_Alarms',
@@ -363,9 +362,6 @@ export class TelemetryHistoryManager {
       const tCold = Number.isFinite(row.tCold) ? Number(row.tCold).toFixed(1) : Number(row.coldFaceTemp || 25).toFixed(1)
       const dT = Number.isFinite(row.dT) ? Number(row.dT).toFixed(1) : Number(row.deltaT || 0).toFixed(1)
       const tAmb = Number.isFinite(row.tAmb) ? Number(row.tAmb).toFixed(1) : Number(row.ambientTemp || 0).toFixed(1)
-      const hum = Math.round(
-        Number.isFinite(row.hum) ? Number(row.hum) : Number.isFinite(row.humidity) ? Number(row.humidity) : 0
-      )
 
       const relay = row.relayStr || (row.relayOn ? 'CLOSED (Charging Active)' : 'OPEN (Standby / Hold)')
       const espState = row.espStateStr || row.stateName || 'HOLD/OFF'
@@ -386,7 +382,6 @@ export class TelemetryHistoryManager {
         tCold,
         dT,
         tAmb,
-        hum,
         `"${relay}"`,
         `"${espState}"`,
         `"${alarms}"`,
@@ -397,7 +392,7 @@ export class TelemetryHistoryManager {
   }
 
   /**
-   * Export recorded telemetry points to a clean 18-column CSV file specifically formatted for Excel analysis.
+   * Export recorded telemetry points to a clean 17-column CSV file specifically formatted for Excel analysis.
    * Defaults to 15-minute (900s) intervals so multi-hour thesis runs produce clean, compact Excel tables.
    * Prepends UTF-8 BOM (\uFEFF) so Excel on Windows immediately opens columns without delimiter confusion.
    */
