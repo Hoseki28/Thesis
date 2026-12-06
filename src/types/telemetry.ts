@@ -48,6 +48,7 @@ export interface Esp32HardwareStatus {
   activeAlarms: string[]
   note?: string
   inaOk?: boolean
+  led5v?: boolean
   vTeg?: number
   vBat?: number
   batPct?: number

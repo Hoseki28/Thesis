@@ -123,7 +123,7 @@ test('PWA manifest and service worker exist and are valid', () => {
   assert.equal(manifest.display, 'standalone')
   assert.ok(Array.isArray(manifest.icons) && manifest.icons.length >= 2)
   const sw = fs.readFileSync(path.resolve('public/sw.js'), 'utf8')
-  assert.match(sw, /teg-monitoring-pwa-v4\.33/)
+  assert.match(sw, /teg-monitoring-pwa-v4\.34/)
   assert.match(sw, /caches\.open/)
   assert.match(sw, /cache\.addAll/)
 })
@@ -237,4 +237,17 @@ test('Charging indicator appears only while charging and hides when idle/open/di
     }),
     false
   )
+})
+
+test('hardwareBridge parses new firmware 5V LED, Est. charge and Post-buck lines', () => {
+  const bridgeSrc = fs.readFileSync(path.resolve('src/services/hardwareBridge.ts'), 'utf8')
+  assert.match(bridgeSrc, /led5v/)
+  assert.match(bridgeSrc, /Post-buck/)
+  assert.ok(bridgeSrc.includes('Est\\.?\\s*charge'))
+  assert.match(bridgeSrc, /'L1'/)
+  assert.match(bridgeSrc, /FORCED ON reached hard voltage ceiling/)
+
+  const inoSrc = fs.readFileSync(path.resolve('firmware/thesis_updated.ino'), 'utf8')
+  assert.ok(inoSrc.includes('PIN_LED5V = 13'))
+  assert.ok(inoSrc.includes('V_TAPER_MARGIN      = 0.70f'))
 })

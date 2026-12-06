@@ -146,6 +146,7 @@ export class HardwareBridge {
       activeAlarms: [] as string[],
       note: undefined as string | undefined,
       inaOk: true,
+      led5v: false,
       lastIntegrationMs: 0,
     }
   }
@@ -812,6 +813,7 @@ export class HardwareBridge {
       activeAlarms: [...c.activeAlarms],
       note: c.note,
       inaOk: c.inaOk,
+      led5v: c.led5v,
       vTeg: c.vTeg,
       vBat: c.vBat,
       batPct: c.batPct,
@@ -972,6 +974,17 @@ export class HardwareBridge {
           this.esp32Cache.stateCode = 6
           this.esp32Cache.stateName = 'OVERCURRENT'
           this.esp32Cache.stateReason = defaultStateReason(6)
+          this.emitFromEsp32Cache(source)
+        } else if (msg.startsWith('FORCED ON reached hard voltage ceiling')) {
+          this.esp32Cache.forceMode = 0
+          this.esp32Cache.relayClosed = false
+          this.esp32Cache.stateCode = 2
+          this.esp32Cache.stateName = 'FULL-HOLD'
+          this.esp32Cache.batPct = 100
+          this.esp32Cache.stateReason = 'post-cutoff stabilization hold'
+          this.emitFromEsp32Cache(source)
+        } else if (msg === '5V LED ON' || msg === '5V LED OFF') {
+          this.esp32Cache.led5v = msg === '5V LED ON'
           this.emitFromEsp32Cache(source)
         } else if (
           msg.includes('5-min FULL-HOLD') ||
@@ -1275,7 +1288,7 @@ export class HardwareBridge {
           if (Number.isFinite(vt)) this.esp32Cache.vTeg = vt
           if (Number.isFinite(vb)) this.esp32Cache.vBat = vb
         }
-        const mSoc = line.match(/SoC\s*~?\s*(\d+)\s*%/i)
+        const mSoc = line.match(/(?:SoC|Est\.?\s*charge)\s*~?\s*(\d+)\s*%/i)
         if (mSoc) {
           const pct = parseInt(mSoc[1], 10)
           if (Number.isFinite(pct)) this.esp32Cache.batPct = pct
@@ -1298,7 +1311,7 @@ export class HardwareBridge {
       }
 
       if (line.startsWith('CURRENT   :')) {
-        const m = line.match(/CURRENT\s*:\s*(?:(?:TEG|Batt)\s*)?([-\d.]+)\s*A/i)
+        const m = line.match(/CURRENT\s*:\s*(?:(?:TEG|Batt|Post-buck)\s*)?([-\d.]+)\s*A/i)
         if (m) {
           const ib = parseFloat(m[1])
           if (Number.isFinite(ib)) {
@@ -1442,6 +1455,11 @@ export class HardwareBridge {
           if (Number.isFinite(vc)) this.esp32Cache.vCloseNow = vc
           if (Number.isFinite(vh)) this.esp32Cache.vHardNow = vh
         }
+        return
+      }
+
+      if (line.startsWith('5V LED    :')) {
+        this.esp32Cache.led5v = /:\s*ON/i.test(line)
         return
       }
 
@@ -1606,6 +1624,7 @@ export class HardwareBridge {
           if (Number.isFinite(Number(json.acsZero))) this.esp32Cache.acsZero = Number(json.acsZero)
           if (Number.isFinite(Number(json.acsVolts))) this.esp32Cache.acsVolts = Number(json.acsVolts)
           if (typeof json.inaOK === 'boolean') this.esp32Cache.inaOk = json.inaOK
+          if (typeof json.led5v === 'boolean') this.esp32Cache.led5v = json.led5v
           if (typeof json.alarmText === 'string') {
             this.parseAlarmsField(json.alarmText)
           } else if (typeof json.alarms === 'string') {
@@ -1853,6 +1872,14 @@ export class HardwareBridge {
 
   public async sendMuteBuzzer(): Promise<boolean> {
     return this.sendCommand('m')
+  }
+
+  public async sendLed5v(on: boolean): Promise<boolean> {
+    return this.sendCommand(on ? 'L1' : 'L0')
+  }
+
+  public async sendToggleLed5v(): Promise<boolean> {
+    return this.sendCommand('L')
   }
 
   public async sendTestLedsBuzzer(): Promise<boolean> {

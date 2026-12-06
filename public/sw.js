@@ -1,5 +1,5 @@
 // TEG Monitoring Service Worker
-const CACHE_NAME = 'teg-monitoring-pwa-v4.33'
+const CACHE_NAME = 'teg-monitoring-pwa-v4.34'
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',

@@ -14,6 +14,7 @@ import {
   IconXCircle,
   IconBluetooth,
   IconUsb,
+  IconLamp,
 } from './Icons'
 
 type SensorHealthStatus = 'ok' | 'warning' | 'fault' | 'disconnected'
@@ -99,14 +100,15 @@ export function ServiceTab({
   const hum = telemetry.hum ?? telemetry.humidity ?? 0
   const vOpenNow = telemetry.vOpenNow ?? 14.6
   const relayOn = Boolean(telemetry.relayOn ?? telemetry.relays?.dcBus)
+  const led5vOn = Boolean(telemetry.esp32?.led5v)
   const dhtOk = telemetry.esp32?.dhtOk !== false
   const stateCode = telemetry.stateCode ?? telemetry.esp32?.stateCode ?? 0
   const battPct =
     stateCode === 0 || vBat < 6.0 || vBat > 16.5
       ? 0
       : stateCode === 2 || stateCode === 7
-      ? 100
-      : Math.min(100, Math.max(0, Math.round(telemetry.batPct ?? telemetry.batteryPct ?? 0)))
+        ? 100
+        : Math.min(100, Math.max(0, Math.round(telemetry.batPct ?? telemetry.batteryPct ?? 0)))
   const battBars =
     stateCode === 0 || vBat < 6.0 || vBat > 16.5
       ? 0
@@ -573,6 +575,33 @@ export function ServiceTab({
             <div className="flex flex-col text-left leading-tight">
               <span>{isFil ? 'I-mute ang Buzzer' : 'Mute Buzzer'}</span>
               <span className="text-[9px] font-mono opacity-80">Cmd: 'm'</span>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={led5vOn}
+            onClick={() =>
+              handleCommand(
+                isFil
+                  ? led5vOn ? 'Patayin ang 5V LED' : 'Buksan ang 5V LED'
+                  : led5vOn ? '5V LED off' : '5V LED on',
+                () => bridge?.sendLed5v(!led5vOn)
+              )
+            }
+            className={`col-span-2 py-2 px-2.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1.5 min-h-[44px] cursor-pointer transition-colors ${led5vOn
+              ? isDark
+                ? 'bg-amber-500/20 border-amber-500 text-amber-300'
+                : 'bg-amber-50 border-amber-500 text-amber-800'
+              : isDark
+                ? 'bg-[#0B0F12] border-[#272A30] text-zinc-300 hover:border-zinc-500'
+                : 'bg-zinc-50 border-zinc-200 text-zinc-700 hover:border-zinc-400'
+              }`}
+          >
+            <IconLamp size={14} className={`${led5vOn ? (isDark ? 'text-amber-300' : 'text-amber-700') : (isDark ? 'text-zinc-400' : 'text-zinc-600')} flex-shrink-0`} />
+            <div className="flex flex-col text-left leading-tight">
+              <span>5V LED (GPIO13)</span>
+              <span className="text-[9px] font-mono opacity-80">Cmd: &apos;L1&apos; / &apos;L0&apos; · {led5vOn ? 'ON' : 'OFF'}</span>
             </div>
           </button>
         </div>

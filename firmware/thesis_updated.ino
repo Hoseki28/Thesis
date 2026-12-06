@@ -2,7 +2,7 @@
   Biomass Gasifier + TEG Charger - DUAL-MODE FIRMWARE (ESP32, Arduino IDE)
   Matched to Fritzing Schematic: "ThesisScetch_2.fzz"  (ACS712-5A current sensor on GPIO35, 16x2 I2C LCD)
   Battery Profile: Tianneng TNE12-15 (12 V, 15 Ah VRLA AGM-Gel)
-  Connected to React PWA "Thesis Energy Dashboard"
+  Connected to React PWA "B-TEG CORE v2.0"
 
   BLE UART: connect from a Web Bluetooth capable browser to "TEG_Charger" using the Nordic UART Service UUIDs below.
   RX accepts commands; TX sends newline-delimited telemetry and status text as notifications.
@@ -19,16 +19,21 @@
     GPIO32 (ADC4)     Battery divider 47k (R9) / 10k (R10) -> Ratio 5.7x + 0.1uF cap
     GPIO33 (ADC5)     TEG divider 150k (R11) / 10k (R12)  -> Ratio 16.0x + 0.1uF cap
     GPIO5             MAX31855 Hot-side Thermocouple CS
-    GPIO17            MAX31855/56 Cold-side Thermocouple CS
+    GPIO17            MAX31855 Cold-side Thermocouple CS
     GPIO18            Shared SPI SCK (CLK)
     GPIO19            Shared SPI MISO (DO)
     GPIO23            DHT22 Data (with 10k R2 pull-up to 3.3V)
-    GPIO14            1-Channel Relay IN (M2, active LOW, COM -> NO)
+    GPIO14            1-Channel Relay IN (M2, active LOW, COM -> NO, fail-safe OPEN)
     GPIO12            Buzzer
+    GPIO13            5V LED via 2N2222 NPN (base via 220 ohm, ON = HIGH). Commands: L1 / L0 / L
     GPIO25            LED1 Green (with 220 ohm R14)
     GPIO26            LED2 Yellow (with 220 ohm R15)
     GPIO27            LED3 Red (with 220 ohm R16)
-    GPIO35            ACS712 current sensor output (ADC1, input-only pin)
+    GPIO35            ACS712 current sensor output (ADC1, input-only pin, post-buck charging rail)
+
+  5V LED WIRING (2N2222 low-side switch):
+    5V -> resistor (~330 ohm) -> LED anode, LED cathode -> Collector
+    Base -> 220 ohm -> GPIO13,  Emitter -> GND (shared with ESP32 GND)
 */
 
 #include <Wire.h>
@@ -154,6 +159,7 @@ const uint8_t PIN_VTEG  = 33;
 const uint8_t PIN_ACS   = 35;  // ACS712 output (after R17/R18 divider). GPIO35 = ADC1, works with BLE.
 const uint8_t PIN_DHT   = 23;
 const uint8_t PIN_BUZZ  = 12;
+const uint8_t PIN_LED5V = 13;  // 2N2222 NPN base via 220 ohm. Active HIGH (HIGH = LED on)
 const uint8_t PIN_LED_G = 25;
 const uint8_t PIN_LED_Y = 26;
 const uint8_t PIN_LED_R = 27;
@@ -174,7 +180,7 @@ const float TEG_TRIM   = 1.1679f;
 const float I_DEADBAND = 0.08f;                // readings below this show as 0 (ACS712 noise)
 
 float batTrim = BAT_TRIM, tegTrim = TEG_TRIM, curTrim = 1.0f;
-float rawI = 0, whHarv = 0, pHarv = 0, vTegPeak = 0;
+float rawI = 0, filtI = 0, whHarv = 0, pHarv = 0, prevPBat = 0, vTegPeak = 0;
 float rawBat = 0, rawTeg = 0;
 Preferences prefs;
 
@@ -206,12 +212,13 @@ const float I_OVER_A       = 2.25f;            // <= 0.15 CA per TNE12-15 datash
 const uint32_t I_OVER_MS   = 2000UL;
 const float TEG_V_ALARM    = 38.0f;            // safely below LM2596 40 V rated max input
 const float TEG_PRESENT_V  = 1.0f;
-const float HOT_ALARM_C    = 150.0f;           // target operating limit (set 230.0f for max-TEG-only alarm)
+const float HOT_ALARM_C    = 150.0f;           // target operating limit (100 C below 250 C TEG ceiling)
 const float COLD_ALARM_C   = 60.0f;
 
 const uint32_t RECONNECT_DWELL_MS  = 60000UL;  // 1 min cooldown for non-full pauses
-const uint32_t FULL_HOLD_MS        = 300000UL; // 5 min FULL-HOLD (use 960000UL for 16 min if exporting 15M CSV)
-const float    I_TAPER_MAX_A       = 0.20f;    // taper-end current near full voltage (TNE12-15 float trickle)
+const uint32_t FULL_HOLD_MS        = 300000UL; // 5 min FULL-HOLD
+const float    I_TAPER_MAX_A       = 0.20f;    // taper-end current near full voltage (TNE12-15 trickle)
+const float    V_TAPER_MARGIN      = 0.70f;    // 14.30 V @ 25 C; 14.12 V @ 32.5 C
 const uint32_t TAPER_DISCONNECT_MS = 180000UL; // 3 min taper confirmation near full voltage
 uint32_t tLowCurrent = 0;
 
@@ -228,6 +235,7 @@ Adafruit_MAX31855 tcCold(PIN_SCK, PIN_CS_COLD, PIN_MISO);
 DHT dht(PIN_DHT, DHT22);
 
 bool lcdOK = false, relayOn = false, muted = false, detailed = false, jsonMode = false;
+bool led5vOn = false;                          // 5V indicator LED (2N2222 on GPIO13), controlled from app
 float vBat = 0, vTeg = 0, iTeg = 0, pBat = 0, pTeg = 0, whTotal = 0, tHot = -1, tCold = -1, tAmb = -1, hum = -1;
 bool hotFault = true, coldFault = true;
 const char *hotWhy = "not read yet", *coldWhy = "not read yet";
@@ -268,22 +276,21 @@ void relayWrite(bool on) {
   digitalWrite(PIN_RELAY, on ? HIGH : LOW);
 #endif
   if (!on) {
+    filtI = 0.0f;
     iTeg = 0.0f;
     pBat = 0.0f;
     pTeg = 0.0f;
     pHarv = 0.0f;
+    prevPBat = 0.0f;
   }
 }
 
-float readPinV(uint8_t pin) {
-  uint32_t sum = 0;
-  for (int i = 0; i < 64; i++) {
-    sum += analogReadMilliVolts(pin);
-  }
-  return (sum / 64.0f) / 1000.0f;
+void led5vWrite(bool on) {
+  led5vOn = on;
+  digitalWrite(PIN_LED5V, on ? HIGH : LOW);    // NPN 2N2222: HIGH = LED on
 }
 
-float readPinVStable(uint8_t pin) {            // median of 9 short bursts: ignores radio/ADC spikes
+float readPinVStable(uint8_t pin) {            // trimmed mean of 9 short bursts: rejects BLE/ADC spikes
   float burst[9];
   for (int b = 0; b < 9; b++) {
     uint32_t sum = 0;
@@ -407,7 +414,7 @@ float readPinMv(uint8_t pin) {                 // calibrated millivolt reading, 
 
 // ---------------- sensor reading ----------------
 void readSensors() {
-  rawBat = readPinV(PIN_VBAT) * K_BAT;
+  rawBat = readPinVStable(PIN_VBAT) * K_BAT;
   vBat   = rawBat * batTrim;
 
   rawTeg = readPinVStable(PIN_VTEG) * K_TEG;
@@ -427,7 +434,7 @@ void readSensors() {
   if (vTeg < 2.50f) vTeg = 0.0f;
   if (vTeg > vTegPeak) vTegPeak = vTeg;
 
-  // Current sensing via ACS712-5A (post-buck battery charging path)
+  // Current sensing via single post-buck ACS712-5A (battery charging path)
   acsVolts = readPinMv(PIN_ACS) * ACS_K;
   bool inWindow = (acsVolts >= ACS_ZERO_MIN && acsVolts <= ACS_ZERO_MAX);
   if (!relayOn && inWindow) {
@@ -437,13 +444,19 @@ void readSensors() {
   acsOK = (acsZero >= ACS_ZERO_MIN && acsZero <= ACS_ZERO_MAX);
   rawI  = acsOK ? CURRENT_SIGN * (acsVolts - acsZero) / ACS_V_PER_A : 0.0f;
 
-  if (!acsOK || !relayOn || rawI < I_DEADBAND) iTeg = 0.0f;
-  else iTeg = rawI * curTrim;
+  if (!acsOK || !relayOn) {
+    filtI = 0.0f;
+    iTeg  = 0.0f;
+  } else {
+    float clampedI = (rawI > 0.0f) ? rawI : 0.0f;
+    filtI = (filtI <= 0.001f) ? clampedI : ((0.7f * filtI) + (0.3f * clampedI));
+    iTeg  = (filtI < I_DEADBAND) ? 0.0f : (filtI * curTrim);
+  }
 
-  // Note: pBat / whTotal reflect true post-buck measured battery charging power/energy.
+  // Post-buck battery charging power (pre-buck TEG current is unmeasured; mirror pBat for consistency)
   pBat  = vBat * iTeg;
-  pTeg  = vTeg * iTeg;
-  pHarv = pBat;  // track battery-delivered power for consistent Wh accounting
+  pTeg  = pBat;
+  pHarv = pBat;
 
   double h = tcHot.readCelsius();
   uint8_t efHot = tcHot.readError();
@@ -470,13 +483,13 @@ void readSensors() {
   }
 
   uint32_t now = millis();
-  if (now - tDht >= 2000) {
+  if (tDht == 0 || (uint32_t)(now - tDht) >= 2000UL) {
     tDht = now;
     float t  = dht.readTemperature();
     float hm = dht.readHumidity();
     if (!isnan(t) && !isnan(hm)) {
       tAmb = t; hum = hm; dhtOK = true; tDhtGood = now;
-    } else if (now - tDhtGood > 10000) {
+    } else if ((uint32_t)(now - tDhtGood) > 10000UL) {
       dhtOK = false;
     }
   }
@@ -502,9 +515,13 @@ void readSensors() {
     batCold = false;
   }
 }
-
-float filtBatPct = 0.0f;
-bool firstBatPct = true;
+// ---------------- Hybrid Resting-OCV + Charging Coulomb-Counting SoC ----------------
+const float    BAT_CAP_AH     = 15.0f;   // Tianneng TNE12-15 nominal capacity (Ah)
+const float    BAT_CHG_EFF    = 0.90f;   // VRLA AGM-Gel coulombic charge efficiency
+const uint32_t REST_ANCHOR_MS = 60000UL; // 60 s zero-current settle before OCV re-anchor
+float    socPct     = 0.0f;
+bool     socInit    = false;
+uint32_t tIdleStart = 0;
 
 float interpCurve(float x, const float *xs, const float *ys, int n) {
   if (x <= xs[0]) return ys[0];
@@ -520,74 +537,63 @@ float interpCurve(float x, const float *xs, const float *ys, int n) {
   return ys[n - 1];
 }
 
-int getBatteryPercent() {
+int updateBatteryPercent(float dtHours) {
   if (state == 0 || vBat < V_BAT_VALID_MIN || vBat > V_BAT_VALID_MAX) {
-    firstBatPct = true;
-    filtBatPct = 0.0f;
+    socInit = false;
+    socPct = 0.0f;
+    tIdleStart = 0;
     return 0;
   }
 
   if (state == 2 || state == 7) {
-    filtBatPct = 100.0f;
-    firstBatPct = false;
+    socPct = 100.0f;
+    socInit = true;
+    tIdleStart = 0;
     return 100;
   }
 
-  // Resting / Not-Charging OCV curve (12 V Tianneng TNE12-15 AGM-Gel)
+  // Resting open-circuit voltage (OCV) anchor for Tianneng TNE12-15 (I = 0 A)
   static const float vRest[]   = { 11.50f, 11.80f, 12.05f, 12.25f, 12.45f, 12.65f, 12.75f, 12.85f };
   static const float socRest[] = {  0.0f,  10.0f,  25.0f,  50.0f,  75.0f,  90.0f,  95.0f, 100.0f };
 
-  // Active Charging base curve up to 14.00 V (+8% top-off as current tapers 0.35 A -> 0.20 A)
-  static const float vChg[]    = { 12.20f, 12.70f, 13.20f, 13.60f, 14.00f };
-  static const float socChg[]  = {  0.0f,  25.0f,  50.0f,  75.0f,  92.0f };
+  // Boot initialization (relay is OPEN during setup, so vBat is true resting OCV)
+  if (!socInit) {
+    socPct = interpCurve(vBat, vRest, socRest, 8);
+    socInit = true;
+    tIdleStart = 0;
+  }
 
-  bool chargingActive = (relayOn && acsOK && iTeg > 0.0f);
-  float rawPct = 0.0f;
+  uint32_t now = millis();
 
-  if (chargingActive) {
-    float effV = vBat - (iTeg * 0.15f);
-    rawPct = interpCurve(effV, vChg, socChg, 5);
-
-    const float taperStartA = 0.35f;
-    if (vBat >= (vOpenNow - 0.15f) && iTeg < taperStartA) {
-      float taperFrac = (taperStartA - iTeg) / (taperStartA - I_TAPER_MAX_A);
-      if (taperFrac < 0.0f) taperFrac = 0.0f;
-      if (taperFrac > 1.0f) taperFrac = 1.0f;
-      rawPct += 8.0f * taperFrac;
+  if (relayOn && acsOK && iTeg > 0.0f) {
+    // Active charging: IGNORE voltage jump; integrate passing amperes (Ah) only
+    tIdleStart = 0;
+    if (dtHours > 0.0f) {
+      float dAh = iTeg * dtHours;
+      socPct += (dAh / BAT_CAP_AH) * BAT_CHG_EFF * 100.0f;
     }
-    if (vBat >= vOpenNow) rawPct = 100.0f;
+    if (socPct > 99.0f) socPct = 99.0f; // hold at 99% until cutoff confirms 100%
   } else {
-    rawPct = interpCurve(vBat, vRest, socRest, 8);
+    // Zero current (relay OPEN or manual switch OFF): wait 60 s, then blend to resting OCV
+    if (tIdleStart == 0) {
+      tIdleStart = now;
+    } else if ((uint32_t)(now - tIdleStart) >= REST_ANCHOR_MS) {
+      float ocvSoc = interpCurve(vBat, vRest, socRest, 8);
+      socPct = (0.98f * socPct) + (0.02f * ocvSoc);
+    }
   }
 
-  if (rawPct < 0.0f) rawPct = 0.0f;
-  if (rawPct > 100.0f) rawPct = 100.0f;
-
-  if (firstBatPct) {
-    filtBatPct = rawPct;
-    firstBatPct = false;
-  } else {
-    float target = (0.90f * filtBatPct) + (0.10f * rawPct);
-    const float maxStepPerTick = 0.5f; // 250 ms loop -> max 2.0 %/sec
-    float delta = target - filtBatPct;
-    if (delta > maxStepPerTick) delta = maxStepPerTick;
-    if (delta < -maxStepPerTick) delta = -maxStepPerTick;
-    filtBatPct += delta;
-  }
-
-  int outPct = (int)(filtBatPct + 0.5f);
-  if (outPct < 0) outPct = 0;
-  if (outPct > 100) outPct = 100;
-  return outPct;
+  if (socPct < 0.0f) socPct = 0.0f;
+  if (socPct > 100.0f) socPct = 100.0f;
+  return (int)(socPct + 0.5f);
 }
 
-// ---------------- charge control ----------------
 void chargeControl() {
   uint32_t now = millis();
 
   if (!overcurrentLatched && iTeg >= I_OVER_A) {
     if (tOver == 0) tOver = now;
-    else if (now - tOver >= I_OVER_MS) {
+    else if ((uint32_t)(now - tOver) >= I_OVER_MS) {
       overcurrentLatched = true;
       fullHoldActive = false;
       fullLatched = false;
@@ -639,16 +645,23 @@ void chargeControl() {
 
   if (forceMode == 1) {
     if (vBat >= vHardNow) {
-      state = 2;
+      forceMode = 0;
       relayWrite(false);
+      state = 2; // FULL-HOLD (fail-safe latch prevents 250 ms chatter)
+      dwellActive = true;
+      fullHoldActive = true;
+      fullLatched = true;
+      tOpened = now;
+      tLowCurrent = 0;
+      event("FORCED ON reached hard voltage ceiling. Reverting to AUTOMATIC (5-min FULL-HOLD).");
     } else {
       state = 1;
       relayWrite(true);
+      dwellActive = false;
+      fullHoldActive = false;
+      fullLatched = false;
+      tLowCurrent = 0;
     }
-    dwellActive = false;
-    fullHoldActive = false;
-    fullLatched = false;
-    tLowCurrent = 0;
     return;
   }
 
@@ -673,11 +686,11 @@ void chargeControl() {
       fullLatched = true;
       tOpened = now;
       event("Battery reached TNE12-15 full voltage limit. Relay OPEN (5-min FULL-HOLD).");
-    } else if (acsOK && vBat >= (vOpenNow - 0.15f) && iTeg <= I_TAPER_MAX_A) {
+    } else if (acsOK && vBat >= (vOpenNow - V_TAPER_MARGIN) && iTeg <= I_TAPER_MAX_A) {
       if (tLowCurrent == 0) {
         tLowCurrent = now;
         state = 1;
-      } else if (now - tLowCurrent >= TAPER_DISCONNECT_MS) {
+      } else if ((uint32_t)(now - tLowCurrent) >= TAPER_DISCONNECT_MS) {
         tLowCurrent = 0;
         relayWrite(false);
         state = 2; // FULL-HOLD
@@ -687,7 +700,7 @@ void chargeControl() {
         tOpened = now;
         char msg[120];
         snprintf(msg, sizeof(msg), "Battery >= %.2fV and taper <= %.2fA for 3 min. Relay OPEN (5-min FULL-HOLD).",
-                 vOpenNow - 0.15f, I_TAPER_MAX_A);
+                 vOpenNow - V_TAPER_MARGIN, I_TAPER_MAX_A);
         event(msg);
       } else {
         state = 1;
@@ -766,12 +779,12 @@ void printStatus() {
   else if (state == 1 && iTeg == 0) snprintf(note, sizeof(note), vTeg < vBat + 0.7f ? "  (TEG voltage too low to charge)" : "  (relay closed, no current yet)");
 
   if (jsonMode) {
-    Out.printf("{\"type\":\"telemetry\",\"timestamp\":\"%s\",\"state\":%d,\"stateName\":\"%s\",\"vTeg\":%.2f,\"vBat\":%.2f,\"batPct\":%d,\"iBat\":%.2f,\"iTeg\":%.2f,\"pBat\":%.2f,\"pTeg\":%.2f,\"pHarv\":%.2f,\"whTotal\":%.3f,\"whHarv\":%.3f,\"vTegPeak\":%.2f,\"tHot\":%.1f,\"tCold\":%.1f,\"dT\":%.1f,\"tAmb\":%.1f,\"hum\":%.1f,\"relayOn\":%s,\"rawBat\":%.2f,\"rawTeg\":%.2f,\"rawI\":%.2f,\"batTrim\":%.4f,\"tegTrim\":%.4f,\"curTrim\":%.4f,\"inaOK\":%s,\"alarms\":%u,\"alarmText\":\"%s\"}\n",
+    Out.printf("{\"type\":\"telemetry\",\"timestamp\":\"%s\",\"state\":%d,\"stateName\":\"%s\",\"vTeg\":%.2f,\"vBat\":%.2f,\"batPct\":%d,\"iBat\":%.2f,\"iTeg\":%.2f,\"pBat\":%.2f,\"pTeg\":%.2f,\"pHarv\":%.2f,\"whTotal\":%.3f,\"whHarv\":%.3f,\"vTegPeak\":%.2f,\"tHot\":%.1f,\"tCold\":%.1f,\"dT\":%.1f,\"tAmb\":%.1f,\"hum\":%.1f,\"relayOn\":%s,\"rawBat\":%.2f,\"rawTeg\":%.2f,\"rawI\":%.2f,\"batTrim\":%.4f,\"tegTrim\":%.4f,\"curTrim\":%.4f,\"inaOK\":%s,\"led5v\":%s,\"alarms\":%u,\"alarmText\":\"%s\"}\n",
       t, state, stateName(), vTeg, vBat, batPctNow, iTeg, iTeg, pBat, pTeg, pHarv, whTotal, whHarv, vTegPeak,
       hotFault ? -1.0f : tHot, coldFault ? -1.0f : tCold, (hotFault || coldFault) ? 0.0f : (tHot - tCold),
       dhtOK ? tAmb : -1.0f, dhtOK ? hum : -1.0f,
       relayOn ? "true" : "false",
-      rawBat, rawTeg, rawI, batTrim, tegTrim, curTrim, acsOK ? "true" : "false", a, al);
+      rawBat, rawTeg, rawI, batTrim, tegTrim, curTrim, acsOK ? "true" : "false", led5vOn ? "true" : "false", a, al);
     return;
   }
 
@@ -783,13 +796,14 @@ void printStatus() {
 
   Out.printf("\n---------------- %s ----------------\n", t);
   Out.printf("STATE     : %s(relay %s)  %s%s\n", stateName(), relayOn ? "CLOSED" : "OPEN", stateReason(), note);
-  Out.printf("VOLTAGE   : TEG %.2f V (raw %.2f)   BATTERY %.2f V (raw %.2f, SoC ~%d%%)\n", vTeg, rawTeg, vBat, rawBat, batPctNow);
+  Out.printf("VOLTAGE   : TEG %.2f V (raw %.2f)   BATTERY %.2f V (raw %.2f, Est. charge ~%d%%)\n", vTeg, rawTeg, vBat, rawBat, batPctNow);
   Out.printf("SENSOR    : ACS712 output %.3f V, zero level %.3f V\n", acsVolts, acsZero);
-  Out.printf("CURRENT   : Batt %.2f A (sensor: %s, raw %.2f, factor %.3f)\n", iTeg, acsOK ? "ACS712 analog" : "NOT OK (zero level off)", rawI, curTrim);
+  Out.printf("CURRENT   : Post-buck %.2f A (sensor: %s, raw %.2f, factor %.3f)\n", iTeg, acsOK ? "ACS712 analog" : "NOT OK (zero level off)", rawI, curTrim);
   Out.printf("POWER     : Batt power %.2f W   delivered energy %.3f Wh   peak TEG %.1f V\n", pBat, whTotal, vTegPeak);
   Out.printf("TEMPERATURE: hot %s C (%s)   cold %s C (%s)   dT %s C\n", sh, hotWhy, sc, coldWhy, sd);
   Out.printf("BATTERY AREA: %.1f C  humidity %.0f %%  (%s)\n", dhtOK ? tAmb : 0.0f, hum, dhtOK ? "DHT22 ok" : "DHT22 NOT READING");
   Out.printf("LIMITS    : open %.2f V, close %.2f V, hard %.2f V\n", vOpenNow, vCloseNow, vHardNow);
+  Out.printf("5V LED    : %s\n", led5vOn ? "ON" : "OFF");
   Out.printf("ALARMS    : %s\n", al);
 }
 
@@ -802,6 +816,7 @@ void printHelp() {
   Out.println("  k  re-zero current sensor    r  clear overcurrent latch");
   Out.println("  a  automatic charging        c  force charging ON");
   Out.println("  o  force charging OFF        v  show raw pin voltages & I2C status");
+  Out.println("  L1 / L0  5V LED on / off     L  toggle 5V LED");
   Out.println("  B10.24 calibrate battery     G13.10 calibrate TEG");
   Out.println("  I0.50  set current to meter reading (relay closed, meter in series)");
   Out.println("  X      reset all calibration factors");
@@ -842,12 +857,14 @@ bool calibrateCurrentFromMeter(float targetA) {
   curTrim = trim;
   prefs.putFloat("cur", curTrim);
 
-  rawI  = averageRawA;
-  iTeg  = rawI * curTrim;
-  pBat  = vBat * iTeg;
-  pTeg  = vTeg * iTeg;
-  pHarv = pBat;
-  tLast = millis();
+  rawI     = averageRawA;
+  filtI    = averageRawA;
+  iTeg     = rawI * curTrim;
+  pBat     = vBat * iTeg;
+  pTeg     = pBat;
+  pHarv    = pBat;
+  prevPBat = pBat;
+  tLast    = millis();
 
   char message[120];
   snprintf(message, sizeof(message), "Current calibration saved: meter %.3f A, raw average %.3f A, factor x%.4f", targetA, averageRawA, curTrim);
@@ -880,6 +897,16 @@ void handleLine(String s) {
     calibrateCurrentFromMeter(valueText.toFloat());
     return;
   }
+  if (c == 'L') {                      // L1 = on, L0 = off, L = toggle
+    String arg = s.substring(1);
+    arg.trim();
+    if (arg.startsWith("=")) arg.remove(0, 1);
+    if (arg == "1") led5vWrite(true);
+    else if (arg == "0") led5vWrite(false);
+    else led5vWrite(!led5vOn);
+    event(led5vOn ? "5V LED ON" : "5V LED OFF");
+    return;
+  }
   switch (c) {
     case 'X':
       batTrim = BAT_TRIM; tegTrim = TEG_TRIM; curTrim = 1.0f;
@@ -889,7 +916,7 @@ void handleLine(String s) {
       event("Calibration reset to accurate defaults (BAT 10.24V / TEG 13.10V)");
       break;
     case 'v': {
-      float pb = readPinV(PIN_VBAT), pt = readPinVStable(PIN_VTEG), pa = readPinMv(PIN_ACS);
+      float pb = readPinVStable(PIN_VBAT), pt = readPinVStable(PIN_VTEG), pa = readPinMv(PIN_ACS);
       Out.printf("\nPIN & HARDWARE CHECK (Multimeter vs GND):\n");
       Out.printf("  GPIO32 battery divider (R9=47k/R10=10k) : Sees %.3f V -> Bat %.2f V\n", pb, pb * K_BAT * batTrim);
       Out.printf("  GPIO33 TEG divider (R11=150k/R12=10k)   : Sees %.3f V -> TEG %.2f V\n", pt, pt * K_TEG * tegTrim);
@@ -903,7 +930,14 @@ void handleLine(String s) {
     case 'j': jsonMode = !jsonMode; event(jsonMode ? "JSON telemetry stream ENABLED" : "JSON telemetry stream DISABLED"); break;
     case 'm': muted = !muted; event(muted ? "Buzzer muted" : "Buzzer on"); break;
     case 't': tTest = millis() + 2000; event("Testing LEDs and buzzer"); break;
-    case 'z': whTotal = 0; whHarv = 0; vTegPeak = 0; event("Energy counters and peak voltage reset"); break;
+    case 'z':
+      whTotal = 0.0f;
+      whHarv = 0.0f;
+      vTegPeak = 0.0f;
+      prevPBat = pBat;
+      tLast = millis();
+      event("Energy counters and peak voltage reset");
+      break;
     case 'k':
       if (relayOn) event("Not zeroed: relay is closed (charging). Send o first, wait 2 s, then k");
       else {
@@ -925,6 +959,8 @@ void setup() {
   pinMode(PIN_RELAY, OUTPUT);
   relayWrite(false);
   pinMode(PIN_BUZZ, OUTPUT); digitalWrite(PIN_BUZZ, LOW);
+  pinMode(PIN_LED5V, OUTPUT);
+  led5vWrite(false);                   // 5V LED starts OFF
   pinMode(PIN_LED_G, OUTPUT); pinMode(PIN_LED_Y, OUTPUT); pinMode(PIN_LED_R, OUTPUT);
   digitalWrite(PIN_LED_G, HIGH); digitalWrite(PIN_LED_Y, HIGH); digitalWrite(PIN_LED_R, HIGH);
 
@@ -986,12 +1022,14 @@ void setup() {
   }
 
   tcHot.begin(); tcCold.begin(); dht.begin();
-  delay(500);
-
-  readSensors();
   printHelp();
 
-  delay(1200);
+  // Wait for DHT22 warm-up (~1.7 s after boot) so initial readSensors() captures valid temp & humidity
+  delay(1700);
+  readSensors();
+  batPctNow = updateBatteryPercent(0.0f);
+  prevPBat = pBat;
+
   digitalWrite(PIN_LED_G, LOW); digitalWrite(PIN_LED_Y, LOW); digitalWrite(PIN_LED_R, LOW);
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
@@ -1008,21 +1046,22 @@ void loop() {
   esp_task_wdt_reset();
   uint32_t now = millis();
 
-  if (now - tSense >= 250) {
+  if ((uint32_t)(now - tSense) >= 250UL) {
     tSense = now;
     readSensors();
     chargeControl();
-    batPctNow = getBatteryPercent();
-
     static bool negWarned = false;
     if (relayOn && rawI < -0.15f) {
       if (!negWarned) { negWarned = true; event("Current reads NEGATIVE while charging: set CURRENT_SIGN to -1 (or swap ACS712 pins 1 and 2)"); }
     } else negWarned = false;
 
-    float dtHours = (now - tLast) / 3600000.0f;
-    whTotal += pBat * dtHours;
-    whHarv  += pBat * dtHours; // battery-delivered Wh (post-buck ACS712)
+    float dtHours = (uint32_t)(now - tLast) / 3600000.0f;
+    float dWh = 0.5f * (prevPBat + pBat) * dtHours; // trapezoidal integration on post-buck battery power
+    whTotal += dWh;
+    whHarv  += dWh;
+    prevPBat = pBat;
     tLast = now;
+    batPctNow = updateBatteryPercent(dtHours);
 
     if (state != lastState) {
       char m[140]; snprintf(m, sizeof(m), "STATE: %s - %s", stateName(), stateReason());
@@ -1058,7 +1097,7 @@ void loop() {
       bleLineBuf += c;
     }
   }
-  if (bleLineBuf.length() > 0 && (uint32_t)(millis() - tBleRx) >= 120) {
+  if (bleLineBuf.length() > 0 && (uint32_t)(millis() - tBleRx) >= 120UL) {
     handleLine(bleLineBuf);
     bleLineBuf = "";
   }
@@ -1099,7 +1138,7 @@ void loop() {
     digitalWrite(PIN_BUZZ, blink ? HIGH : LOW);
   }
 
-  if (now - tLcd >= 500) { tLcd = now; updateLcd(); }
-  if (now - tPrint >= PRINT_MS) { tPrint = now; printStatus(); }
+  if ((uint32_t)(now - tLcd) >= 500UL) { tLcd = now; updateLcd(); }
+  if ((uint32_t)(now - tPrint) >= PRINT_MS) { tPrint = now; printStatus(); }
   delay(10);
 }
